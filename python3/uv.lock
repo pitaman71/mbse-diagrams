@@ -597,7 +597,7 @@ wheels = [
 
 [[package]]
 name = "mbse-diagrams"
-version = "0.12.1"
+version = "0.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "kiwisolver" },
@@ -630,7 +630,7 @@ dev = [
 
 [[package]]
 name = "mbse-schemas"
-version = "0.26.12"
+version = "0.41.2"
 source = { editable = "../../mbse-schemas/python3" }
 
 [package.metadata]

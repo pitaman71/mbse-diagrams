@@ -1,6 +1,7 @@
 """The suites' bench: two stores with the layouts installed and one diagram, `overview`, and a step for each kind of
-mutation, each a transaction expression run in the source store; its effect, a journal entry, is journalled and
-followed by a `Driver` in the layout store, which the suites read.
+mutation, each a transaction expression run in the source store; what it changed, a journal transaction (a
+`Changes.Transaction`), is journalled and followed by a `Driver` in the layout store, which the suites read, each read
+within a transaction of the store it reads.
 
 A shape is named by its handle, the path it was made at: `cpu` a top-level shape, `cpu.a` the child `a` of `cpu`. Every
 shape is owned by the diagram, by its handle, which is unique in it, and is a member of it, contained or not; a child is
@@ -36,7 +37,8 @@ def grid_symbol(path: str) -> str:
 
 def name_of(x: Any) -> str:
     """A shape's name, the last part of its handle; the diagram's, for the diagram; and a grid's or a cell's, its
-    owners' names too, `cpu/grid/0,1`, since every grid is a `grid` and cells of different grids share coordinates."""
+    owners' names too, `cpu/grid/0,1`, since every grid is a `grid` and cells of different grids share coordinates;
+    read within a transaction."""
     kind = x.as_schema().name
     if kind == "Container.OfCell":
         return f"{name_of(Logical.owner_of(x))}/{x.row.get()},{x.column.get()}"
@@ -46,6 +48,22 @@ def name_of(x: Any) -> str:
     if kind != "Logical.OfGrid":
         return name
     return f"{name_of(Logical.owner_of(x))}/{name}"
+
+
+def path_name(path: dict[str, Any]) -> str:
+    """The name `name_of` gives the object a path designates, read from the keys of the entries it passes: a cell's
+    by its row and column, a grid's as `grid`."""
+    keys, at = [], path["next"]
+    while "entry" in at:
+        keys.append(at["entry"]["properties"])
+        at = at["entry"]["next"]
+
+    def named(k: int) -> str:
+        if "row" in keys[k]:
+            return f"{named(k - 1)}/{keys[k]['row']},{keys[k]['column']}"
+        name = keys[k]["name"]
+        return f"{named(k - 1)}/{name}" if name == "grid" else name.rsplit(".", 1)[-1]
+    return named(len(keys) - 1)
 
 
 def number(v: Any) -> Any:
@@ -64,7 +82,7 @@ def written(store: Any, tx: Any) -> str:
     (pattern,) = json.loads(JSON.dumps(Plain.ToPlain(store).Transaction(tx)))["mutations"][0]["upsert"]["exists"]
 
     def schema(symbol: str) -> str:  # a schema's path ends with its module's name, then its own
-        names, at = [], pattern["symbols"][symbol]["schema"][0]["$ref"]["next"]
+        names, at = [], pattern["symbols"][symbol]["schema"][0]["path"]["next"]
         while "entry" in at:
             names.append(at["entry"]["properties"]["name"])
             at = at["entry"]["next"]
@@ -80,12 +98,13 @@ def written(store: Any, tx: Any) -> str:
                         link = next(x for x in entry["mutations"] if "as_link" in x)["as_link"]
                         at = {x["as_property"]["name"]: x["as_property"]["mutations"][0]["set"]["value"]
                               for x in entry["mutations"] if "as_property" in x}
-                        owner[link["mutations"][0]["set"]["ref"]["symbol"]] = (symbol, f"{at['row']},{at['column']}")
+                        owner[link["mutations"][0]["set"]["reference"]["symbol"]] = (
+                            symbol, f"{at['row']},{at['column']}")
                 elif m.get("as_adjacency", {}).get("name") == "owns":
                     for entry in m["as_adjacency"]["mutations"][0]["insert"]["entries"]:
                         link = next(x for x in entry["mutations"] if "as_link" in x)["as_link"]
                         prop = next(x for x in entry["mutations"] if "as_property" in x)["as_property"]
-                        owner[link["mutations"][0]["set"]["ref"]["symbol"]] = (
+                        owner[link["mutations"][0]["set"]["reference"]["symbol"]] = (
                             symbol, prop["mutations"][0]["set"]["value"])
                 elif "as_property" in m:
                     values.setdefault(symbol, {})[m["as_property"]["name"]] = m["as_property"]["mutations"][0]["set"][
@@ -201,8 +220,9 @@ class Bench:
     def unspec(self, box: str, a: str, b: str) -> str:
         """The adjacency specs from `box`'s child `a` to its child `b` removed."""
         pa = self._path(box, a)
-        names = [Logical.name_of(e.adjacency) for e in self.shape(pa).adjacent_to
-                 if name_of([x.shape for x in e.adjacency.to_shape][0]) == b]
+        with self.store.transaction():
+            names = [Logical.name_of(e.adjacency) for e in self.shape(pa).adjacent_to
+                     if name_of([x.shape for x in e.adjacency.to_shape][0]) == b]
         sa = symbol(pa)
         return self._step("unspec", (box, a, b), [pa], *[lambda _, n=n: getattr(_, sa).owns(
             lambda x: x.remove(lambda e: e.name(n))) for n in names])
@@ -215,29 +235,31 @@ class Bench:
     def move(self, handle: str, to: str) -> str:
         """The shape `handle` moved, in one mutation, from its container, or the diagram's top level, into `to`, a
         shape, keeping its handle and what it owns, with its adjacency specs, from and to it, removed."""
-        container = Logical.container_of(self.shape(handle))
-        here = "" if container.as_schema().name == "Logical.OfDiagram" else Logical.name_of(container)
+        with self.store.transaction():
+            container = Logical.container_of(self.shape(handle))
+            here = "" if container.as_schema().name == "Logical.OfDiagram" else Logical.name_of(container)
         return self._relocate("move", (handle, to), [handle], here, to)
 
     def _relocate(self, kind: str, args: tuple[Any, ...], handles: list[str], here: str, to: str) -> str:
         """The mutation that takes the shapes `handles` from `here` to `to`, each `""` for the diagram's top level."""
         paths, specs = [p for p in (here, to) if p] + list(handles), []
-        for handle in handles:
-            shape, s = self.shape(handle), symbol(handle)
-            if here:
-                specs.append(lambda _, s=s: getattr(_, grid_symbol(here)).children(
-                    lambda x: x.remove(lambda e: e.child(getattr(_, s)))))
-            if to:
-                specs.append(lambda _, s=s: getattr(_, grid_symbol(to)).children([getattr(_, s)]))
-            for e in shape.adjacent_to:  # its own specs
-                specs.append(lambda _, s=s, n=Logical.name_of(e.adjacency): getattr(_, s).owns(
-                    lambda x: x.remove(lambda e: e.name(n))))
-            for e in shape.adjacent_from:  # its siblings' specs to it
-                (owner,) = [x.shape for x in e.adjacency.from_shape]
-                if Logical.name_of(owner) not in handles:
-                    paths.append(Logical.name_of(owner))
-                    specs.append(lambda _, o=symbol(Logical.name_of(owner)), n=Logical.name_of(e.adjacency): getattr(
-                        _, o).owns(lambda x: x.remove(lambda e: e.name(n))))
+        with self.store.transaction():
+            for handle in handles:
+                shape, s = self.shape(handle), symbol(handle)
+                if here:
+                    specs.append(lambda _, s=s: getattr(_, grid_symbol(here)).children(
+                        lambda x: x.remove(lambda e: e.child(getattr(_, s)))))
+                if to:
+                    specs.append(lambda _, s=s: getattr(_, grid_symbol(to)).children([getattr(_, s)]))
+                for e in shape.adjacent_to:  # its own specs
+                    specs.append(lambda _, s=s, n=Logical.name_of(e.adjacency): getattr(_, s).owns(
+                        lambda x: x.remove(lambda e: e.name(n))))
+                for e in shape.adjacent_from:  # its siblings' specs to it
+                    (owner,) = [x.shape for x in e.adjacency.from_shape]
+                    if Logical.name_of(owner) not in handles:
+                        paths.append(Logical.name_of(owner))
+                        specs.append(lambda _, o=symbol(Logical.name_of(owner)), n=Logical.name_of(e.adjacency):
+                                     getattr(_, o).owns(lambda x: x.remove(lambda e: e.name(n))))
         return self._step(kind, args, paths, *specs, grids=[here, to])
 
     def turn(self, box: str, degrees: float) -> str:
@@ -286,7 +308,7 @@ class Bench:
     # --- reading the layouts ---
 
     def shape(self, path: str) -> Any:
-        """The shape at `path`, or the diagram for `""`."""
+        """The shape at `path`, or the diagram for `""`, within a transaction of the layout store."""
         return self.overview.owns({"name": path}) if path else self.overview
 
     @property
@@ -296,28 +318,32 @@ class Bench:
     def cells(self, box: str) -> str:
         """Each cell of `box`'s grid, in row and column order: its row and column, the names of the children it holds,
         in order, each with its order, and its axis and extents."""
-        grid = Logical.grid_of(self.shape(box))
-        return text([[[e.cell.row.get(), e.cell.column.get()], [[name_of(h.shape), h.order.get()]
-                                                                 for h in e.cell.children],
-                      e.cell.grows.get(), e.cell.rows.get(), e.cell.columns.get()]
-                     for e in sorted(grid.cells, key=lambda e: (e.cell.row.get(), e.cell.column.get()))])
+        with self.store.transaction():
+            grid = Logical.grid_of(self.shape(box))
+            return text([[[e.cell.row.get(), e.cell.column.get()], [[name_of(h.shape), h.order.get()]
+                                                                     for h in e.cell.children],
+                          e.cell.grows.get(), e.cell.rows.get(), e.cell.columns.get()]
+                         for e in sorted(grid.cells, key=lambda e: (e.cell.row.get(), e.cell.column.get()))])
 
     def rules(self, box: str) -> str:
         """`box`'s grid's rules, in the order they reached it: each one's shapes, degrees and whether it is ignored."""
         found = []
-        for e in Logical.grid_of(self.shape(box)).rules:
-            (spec,) = [s.adjacency for s in e.rule.spec]
-            found.append([[x.shape for x in spec.from_shape][0], [x.shape for x in spec.to_shape][0],
-                          spec.rotation.degrees.get(), e.rule.ignored.get()])
-        return text(found)
+        with self.store.transaction():
+            for e in Logical.grid_of(self.shape(box)).rules:
+                (spec,) = [s.adjacency for s in e.rule.spec]
+                found.append([[x.shape for x in spec.from_shape][0], [x.shape for x in spec.to_shape][0],
+                              spec.rotation.degrees.get(), e.rule.ignored.get()])
+            return text(found)
 
     def queue(self, box: str) -> str:
         """`box`'s grid's ignored rules, in their order: each one's shapes and degrees."""
-        return text(Container.ignored(self.shape(box)))
+        with self.store.transaction():
+            return text(Container.ignored(self.shape(box)))
 
     def problems(self, *boxes: str) -> list[list[str]]:
         validate = Validators.Validate(self.store).Reachable
-        return [validate(self.store.Logical.OfShape, self.shape(box)) for box in boxes]
+        with self.store.transaction():
+            return [validate(self.store.Logical.OfShape, self.shape(box)) for box in boxes]
 
     def replay(self) -> list[int]:
         """Has a fresh driver follow the journal again, in order, in a fresh layout store, as a viewer would, and gives
@@ -337,7 +363,8 @@ class Bench:
         """Where the store's frames and placements differ from a layout of the diagram made afresh, from what it holds
         now, by more than two millionths of a unit, each by the name of what it annotates: none, where following
         mutation by mutation ends as placing it all at once does."""
-        tx = Placement.Layout(self.overview).follow([self.overview])
+        with self.store.transaction():
+            tx = Placement.Layout(self.overview).follow([self.overview])
         return _unmatched("[]" if tx is None else written(self.store, tx), self.held())
 
     def held(self) -> str:
@@ -358,7 +385,8 @@ class Bench:
                     for h in k.cell.children:
                         visit(h.shape)
 
-        visit(self.overview)
+        with self.store.transaction():
+            visit(self.overview)
         return json.dumps(number(rows), separators=(",", ":"))
 
     # --- running a step ---
@@ -413,22 +441,25 @@ class Bench:
     def _step(self, kind: str, args: tuple[Any, ...], paths: list[str], *specs: Any,
               spec: bool | dict[str, Any] = False, made: list[str] | None = None,
               grids: list[str] | None = None) -> str:
-        """Runs a step's mutation in the source store, and has the driver follow its effect, its journal entry, in the
+        """Runs a step's mutation in the source store, and has the driver follow its journal transaction, in the
         layout store: none, where the mutation changed nothing."""
         count = len(self.effects)
         self.source.transaction(self._expression(paths, *specs, spec=spec, made=made, grids=grids))
-        entry = (JSON.dumps(Plain.ToPlain(self.source).Transaction(self.effects[-1])) if len(self.effects) > count
+        journal = self.source.registered("Changes.Journal")
+        entry = (JSON.dumps(Plain.ToPlain(self.source)(journal, self.effects[-1])[0]) if len(self.effects) > count
                  else None)
         adjusted = self._apply(kind, args, entry)
         self.journal.append((kind, args, entry, adjusted, self.placed))
         return adjusted
 
     def _apply(self, kind: str, args: tuple[Any, ...], entry: str | None) -> str:
-        """The driver follows a journal entry, `entry`, plain data as text, or nothing: the container layout's
+        """The driver follows a journal transaction, `entry`, plain data as text, or nothing: the container layout's
         adjustments, as text; `placed` is what placement wrote."""
         if entry is None:
             adjustments, tx = [], None
         else:
-            adjustments, tx = self.driver.follow(Plain.FromPlain(self.store).Transaction(JSON.loads(entry)))
+            transaction = Plain.FromPlain(self.store)(self.store.registered("Changes.Transaction"), JSON.loads(entry))
+            adjustments, tx = self.driver.follow(transaction)
         self.placed = "" if not self.physical else "[]" if tx is None else written(self.store, tx)
-        return text(adjustments)
+        return text([{k: path_name(Plain.ToPlain(self.store)(v.as_schema(), v)["path"]) if hasattr(v, "as_schema")
+                      else v for k, v in a.items()} for a in adjustments])  # each object by its reference's name

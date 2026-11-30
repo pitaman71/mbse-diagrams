@@ -61,8 +61,10 @@ def _tidy(v: float) -> float:
 
 @dataclass
 class _Annotation:
-    """A frame or a placement, as an element writes it: its values, read from the engine."""
-    of: Any
+    """A frame or a placement, as an element writes it: what it annotates, `of`, by the steps of its path from the
+    diagram directory, each its schema's name and the key its owner owns it by; and its values, read from the
+    engine."""
+    of: tuple[tuple[str, tuple[Any, ...]], ...]
     kind: str  # "frame" or "placement"
     role: str
     values: Callable[[], list[float]]
@@ -70,15 +72,18 @@ class _Annotation:
 
 @dataclass(eq=False)
 class _Element:
-    """A shape or the diagram: the constraints and annotations it translates to, as last translated."""
+    """A shape or the diagram: its name among its diagram's shapes (None for the diagram), and the constraints and
+    annotations it translates to, as last translated; `x`, its object, as the visit `seen` read it."""
     x: Any
+    name: str | None
     key: str
     depth: int
     unit: float
+    seen: int = 0
     turn: float = 0.0
     constraints: dict[str, Constraint] = field(default_factory=dict)
     annotations: dict[Any, _Annotation] = field(default_factory=dict)
-    children: dict[Any, None] = field(default_factory=dict)  # an ordered set: removals in a fixed order
+    children: dict[str | None, None] = field(default_factory=dict)  # an ordered set: removals in a fixed order
 
 
 def unit_length(x: Any) -> float:
@@ -89,32 +94,31 @@ def unit_length(x: Any) -> float:
 
 
 class Layout:
-    """One diagram's physical layout, followed one mutation at a time."""
+    """One diagram's physical layout, followed one mutation at a time. Each of its calls is made within a transaction
+    of the diagram's store, in which it reads the diagram again, by its name in the diagram directory, and each shape
+    it holds by its name in the diagram: what it holds of them outlives each transaction."""
 
     def __init__(self, diagram: Any, engine: Engine | None = None) -> None:
-        self._diagram = diagram
+        self._store = Proxies.store_of(diagram)
+        self._name = Logical.name_of(diagram)
         self._set = ConstraintSet(KiwiEngine() if engine is None else engine)
-        self._elements: dict[Any, _Element] = {}
+        self._elements: dict[str | None, _Element] = {}  # by the shape's name, None for the diagram's
         self._dirty: dict[_Element, None] = {}  # an ordered set
-        self._written: dict[Any, list[float]] = {}
+        self._written: dict[Any, list[float]] = {}  # by the annotated object's steps
         self._tuned = ""
         self._made = 0  # elements made so far: each key is its own
+        self._visit = 0  # each call's: the elements read in it
+        self._diagram: Any = None  # as this call reads it
 
     def removing(self, shape: Any) -> None:
         """Before a mutation removes `shape`: drops its constraints and annotations, and its children's."""
-        e = self._elements[shape]
-        for child in list(e.children):
-            self.removing(child)
-        for id in e.constraints:
-            self._set.change(id, None)
-        for of in e.annotations:
-            self._written.pop(of, None)
-        del self._elements[shape]
-        self._dirty.pop(e, None)
+        self._begin()
+        self._drop(Logical.name_of(shape))
 
     def follow(self, touched: list[Any]) -> Any:
         """After a mutation, given the objects it touched: translates again what they touch, solves, and returns the
         mutation that writes what changed, or None."""
+        self._begin()
         tuned = json.dumps(_tuning(self._diagram))
         if tuned != self._tuned:  # every unit length and margin with it
             self._tuned = tuned
@@ -147,11 +151,50 @@ class Layout:
                     rounded = [_tidy(v) for v in values]
                     self._written[a.of] = rounded
                     changed.append((a, rounded))
-        return _mutation(self._diagram, changed) if changed else None
+        return _mutation(self._store, changed) if changed else None
 
     def ignored(self) -> list[str]:
         """The ids of the constraints the engine refused, queued in order."""
         return self._set.ignored()
+
+    # --- what it reads, within each call's transaction ---
+
+    def _begin(self) -> None:
+        """A call begins: its diagram read again, and each element when it is next needed."""
+        self._visit += 1
+        self._diagram = self._store.singleton("Logical.Diagrams").owns({"name": self._name})
+
+    def _of(self, e: _Element) -> Any:
+        """An element's object, read in this call: a shape's, by its name, where the call has not yet read it, as the
+        diagram's it always has."""
+        if e.seen != self._visit:
+            e.x = self._diagram.owns({"name": e.name})
+            e.seen = self._visit
+        return e.x
+
+    def _drop(self, name: str | None) -> None:
+        """Drops an element's constraints and annotations, and its children's."""
+        e = self._elements[name]
+        for child in list(e.children):
+            self._drop(child)
+        for id in e.constraints:
+            self._set.change(id, None)
+        for key in e.annotations:
+            self._written.pop(key, None)
+        del self._elements[name]
+        self._dirty.pop(e, None)
+
+    @staticmethod
+    def _annotate(annotations: dict[Any, _Annotation], x: Any, kind: str, role: str,
+                  values: Callable[[], list[float]]) -> None:
+        """The annotation of `x`, a frame or a placement, by the steps of its path from the diagram directory."""
+        steps = []
+        while x.as_schema().name != "Logical.DiagramDirectory":
+            name = x.as_schema().name
+            steps.append((name, (x.row.get(), x.column.get()) if name == "Container.OfCell" else (Logical.name_of(x),)))
+            x = Logical.owner_of(x)
+        of = tuple(reversed(steps))
+        annotations[of] = _Annotation(of, kind, role, values)
 
     # --- what a touched object touches ---
 
@@ -167,13 +210,15 @@ class Layout:
             self._dirty[self._element(Logical.container_of(at))] = None  # where it is held
 
     def _element(self, x: Any) -> _Element:
-        e = self._elements.get(x)
+        name = None if _is_diagram(x) else Logical.name_of(x)
+        e = self._elements.get(name)
         if e is None:
-            depth = 0 if _is_diagram(x) else self._element(Logical.container_of(x)).depth + 1
-            e = _Element(x, f"e{self._made}.{Logical.name_of(x)}", depth, unit_length(x))
+            depth = 0 if name is None else self._element(Logical.container_of(x)).depth + 1
+            e = _Element(x, name, f"e{self._made}.{Logical.name_of(x)}", depth, unit_length(x))
             self._made += 1
-            self._elements[x] = e
+            self._elements[name] = e
             self._dirty[e] = None
+        e.x, e.seen = x, self._visit
         return e
 
     # --- translation ---
@@ -186,12 +231,12 @@ class Layout:
         def add(label: str, c: Constraint) -> None:
             made[f"{e.key}:{label}"] = c
 
-        if _is_shape(e.x):
+        if _is_shape(self._of(e)):
             self._shape(e, add, annotations)
         self._grid(e, add, annotations)
-        for of in e.annotations:
-            if of not in annotations:
-                self._written.pop(of, None)
+        for key in e.annotations:
+            if key not in annotations:
+                self._written.pop(key, None)
         e.annotations = annotations
         return made
 
@@ -200,7 +245,7 @@ class Layout:
         def v(n: str) -> str:
             return f"{e.key}.{n}"
 
-        s = e.x
+        s = self._of(e)
         tuned = _tuning(_diagram_of(s))
         minimum, title = _tidy(tuned["minimum"] * e.unit), _tidy(tuned["title"] * e.unit)
         origins = [x.point for x in s.origin]
@@ -246,7 +291,7 @@ class Layout:
             return self._set.value(v(n))
 
         for point, _, at, direction in offsets:
-            annotations[point] = _Annotation(point, "placement", "point", lambda at=at, direction=direction: [
+            self._annotate(annotations, point, "placement", "point", lambda at=at, direction=direction: [
                 value("ox") + at[0], value("oy") + at[1], at[0], at[1], direction])
 
     def _grid(self, e: _Element, add: Add, annotations: dict[Any, _Annotation]) -> None:
@@ -257,13 +302,14 @@ class Layout:
         def value(n: str) -> float:
             return self._set.value(v(n))
 
-        grid = _grid_of(e.x)
-        diagram = _is_diagram(e.x)
+        x = self._of(e)
+        grid = _grid_of(x)
+        diagram = _is_diagram(x)
         if diagram:
-            e.unit = _tuning(e.x)["unit"]
+            e.unit = _tuning(x)["unit"]
         if grid is None:  # the diagram, once it has its grid, or a shape, once it is a container
             return
-        t = _tuning(_diagram_of(e.x))
+        t = _tuning(_diagram_of(x))
         m = t["margin"]
         unit, turn = e.unit * t["scaling"], e.turn + (grid.cell_rotation.degrees.get() or 0.0)
 
@@ -273,12 +319,12 @@ class Layout:
         if diagram:
             add("grid.left", _c("==", 0, (1, v("gL"))))
             add("grid.top", _c("==", 0, (1, v("gT"))))
-            annotations[e.x] = _Annotation(e.x, "frame", "diagram", lambda: [
+            self._annotate(annotations, x, "frame", "diagram", lambda: [
                 0.0, 0.0, 0.0, 0.0, value("gW"), value("gH"), e.unit])
-        annotations[grid] = _Annotation(grid, "frame", "grid", lambda: [
+        self._annotate(annotations, grid, "frame", "grid", lambda: [
             value("gL"), value("gT"), value("gL") - at()[0], value("gT") - at()[1], value("gW"), value("gH"), e.unit])
         cells = _cells_of(grid)
-        children: dict[Any, None] = {}
+        children: dict[str | None, None] = {}
         if not cells:
             add("grid.width", _c("==", 0, (1, v("gW"))))
             add("grid.height", _c("==", 0, (1, v("gH"))))
@@ -295,14 +341,14 @@ class Layout:
         rows = Logical.settings(grid)[1] == "rows"
         for cell, row, column, shapes in cells:
             cx, cy, cw, ch = f"column{column}.X", f"row{row}.Y", f"column{column}.W", f"row{row}.H"
-            annotations[cell] = _Annotation(cell, "frame", "cell", lambda cx=cx, cy=cy, cw=cw, ch=ch: [
+            self._annotate(annotations, cell, "frame", "cell", lambda cx=cx, cy=cy, cw=cw, ch=ch: [
                 value(cx), value(cy), value(cx) - value("gL"), value(cy) - value("gT"), value(cw), value(ch), e.unit])
             along, along_size, across, across_size, s_along, s_along_size, s_across, s_across_size = (
                 (cy, ch, cx, cw, "T", "H", "L", "W") if rows else (cx, cw, cy, ch, "L", "W", "T", "H"))
             kids: list[_Element] = []
             for s in shapes:
                 child = self._element(s)
-                children[s] = None
+                children[child.name] = None
                 if child.unit != unit or child.turn != turn:  # a context its points are placed in
                     child.unit, child.turn = unit, turn
                     self._dirty[child] = None
@@ -325,14 +371,15 @@ class Layout:
                 def value2(n: str, w: Callable[[str], str] = w) -> float:
                     return self._set.value(w(n))
 
-                annotations[k.x] = _Annotation(k.x, "frame", "shape", lambda value2=value2, k=k, cx=cx, cy=cy: [
+                self._annotate(annotations, k.x, "frame", "shape", lambda value2=value2, k=k, cx=cx, cy=cy: [
                     value2("L"), value2("T"), value2("L") - value(cx), value2("T") - value(cy), value2("W"),
                     value2("H"), k.unit])
                 origins = [x.point for x in k.x.origin]
                 if origins:
                     direction = _compass_of(origins[0])
-                    annotations[origins[0]] = _Annotation(
-                        origins[0], "placement", "point", lambda value2=value2, direction=direction, cx=cx, cy=cy: [
+                    self._annotate(
+                        annotations, origins[0], "placement", "point",
+                        lambda value2=value2, direction=direction, cx=cx, cy=cy: [
                             value2("ox"), value2("oy"), value2("ox") - value(cx), value2("oy") - value(cy),
                             direction])
             first, last = kids[0], kids[-1]
@@ -344,28 +391,26 @@ class Layout:
 
 # --- the mutation that writes what changed ---
 
-def _mutation(diagram: Any, changed: list[tuple[_Annotation, list[float]]]) -> Any:
-    """An upsert of each changed annotation, found by its owner's path from the diagram directory."""
-    store = Proxies.store_of(diagram)
+def _mutation(store: Any, changed: list[tuple[_Annotation, list[float]]]) -> Any:
+    """An upsert of each changed annotation, found by its owner's path from the diagram directory; built outside the
+    transaction open, a value that outlives it."""
     symbols: dict[str, Any] = {"directory": store.Logical.DiagramDirectory}
     specs: list[Callable[[Any], Any]] = []
-    named: dict[Any, str] = {}
+    named: dict[Any, str] = {(): "directory"}
 
-    def name(x: Any) -> str:
-        kind = x.as_schema().name
-        if kind == "Logical.DiagramDirectory":
-            return "directory"
-        s = named.get(x)
+    def name(steps: tuple[tuple[str, tuple[Any, ...]], ...]) -> str:
+        s = named.get(steps)
         if s is None:
-            owner = name(Logical.owner_of(x))  # owners first, so that the upsert finds each by its owner and key
-            s = named[x] = f"o{len(named)}"
+            owner = name(steps[:-1])  # owners first, so that the upsert finds each by its owner and key
+            kind, key = steps[-1]
+            s = named[steps] = f"o{len(named) - 1}"
             module, schema = kind.split(".")
             symbols[s] = getattr(getattr(store, module), schema)
             if kind == "Container.OfCell":  # its grid's, by its row and column
-                specs.append(lambda _, owner=owner, s=s, r=x.row.get(), c=x.column.get(): getattr(_, owner).cells(
+                specs.append(lambda _, owner=owner, s=s, r=key[0], c=key[1]: getattr(_, owner).cells(
                     lambda a: a.insert(lambda e: e.cell(getattr(_, s)).row(r).column(c))))
             else:
-                specs.append(lambda _, owner=owner, key=Logical.name_of(x), s=s: getattr(_, owner).owns(
+                specs.append(lambda _, owner=owner, key=key[0], s=s: getattr(_, owner).owns(
                     {key: lambda e: e.owned(getattr(_, s))}))
         return s
 
@@ -388,7 +433,7 @@ def _mutation(diagram: Any, changed: list[tuple[_Annotation, list[float]]]) -> A
             specs += [lambda _, o=o, w=w: getattr(_, o).owns({"placement": lambda e: e.owned(getattr(_, w))}),
                       lambda _, o=o, w=w: getattr(_, w).point([getattr(_, o)]),
                       lambda _, w=w, placed=placed, d=values[4]: placed(getattr(_, w)).direction(d)]
-    return store.Mutations.OfTransaction(lambda t: t.mutations([lambda mu: mu.upsert(lambda u: u.exists([
+    return store.expressed(lambda t: t.mutations([lambda mu: mu.upsert(lambda u: u.exists([
         lambda p: p.symbols(symbols).spec(specs)]))]))
 
 

@@ -5,7 +5,7 @@ physical layout each leaves, and writes a page to step through them.
 
 Runs the code cells of each test notebook that uses the bench (`tests/support.py`), in order, as the notebook would,
 with the bench's steps wrapped: each step is recorded with the case it belongs to (its markdown heading, `## ID ·
-title`), its journal entry, the effect the bench journals, the adjustments the container layout made to it, and its container's
+title`), its journal transaction, which the bench journals, the adjustments the container layout made to it, and its container's
 data model and container model before and after. The container model is then replayed one adjustment at a time, so
 that the page shows each adjustment's state; replayed, each step must end where the container layout did, which the
 tool checks. Each step also records the physical layout of the whole diagram before and after it, and the frames and
@@ -63,6 +63,16 @@ class Recorder:
 RECORDER = Recorder()
 
 
+def reading(read: Any) -> Any:
+    """`read(bench, ...)`, made within a transaction of the bench's layout store, as every read of its data is."""
+    @functools.wraps(read)
+    def within(bench: Any, *args: Any) -> Any:
+        with bench.store.transaction():
+            return read(bench, *args)
+    return within
+
+
+@reading
 def where(bench: Any, handle: str) -> str:
     """The handle of the container the shape `handle` is in, or `""` for the diagram's top level."""
     container = Logical.container_of(bench.shape(handle))
@@ -70,6 +80,7 @@ def where(bench: Any, handle: str) -> str:
 PLACE = {"force": False}  # whether the notebook running builds benches the tool should place
 
 
+@reading
 def physical_model(bench: Any) -> list[dict[str, Any]] | None:
     """The whole diagram's physical layout: each frame, of the diagram, a grid, a cell or a shape, and each point's
     placement, keyed by its path; None for a bench that does not place."""
@@ -114,6 +125,7 @@ def physical_model(bench: Any) -> list[dict[str, Any]] | None:
     return items
 
 
+@reading
 def data_model(bench: Any, box: str) -> dict[str, Any] | None:
     """The logical layout of the container at `box`: its children, in order, and the adjacency specs from each."""
     try:
@@ -136,6 +148,7 @@ def data_model(bench: Any, box: str) -> dict[str, Any] | None:
     return {"container": box or support.name_of(shape), "children": children}
 
 
+@reading
 def container_model(bench: Any, box: str) -> dict[str, Any] | None:
     """The container model of the container at `box`: its grid, its cells and their shapes, and its rules; None until
     the container layout has taken its grid's settings."""
@@ -246,12 +259,13 @@ def wrap() -> None:
         data_after, model_after = data_model(self, box), container_model(self, box)
         physical_after = physical_model(self)
         entry = self.journal[-1][2]
-        mutation = json.loads(entry) if entry else None  # the step's journal entry, its effect; none where it changed nothing
+        mutation = json.loads(entry) if entry else None  # the step's journal transaction; none where it changed nothing
         error = None  # the driver refuses nothing
         adjustments = json.loads(adjusted)
         states, state = [], model_before
-        moved = ({support.name_of(self.shape(support.Bench._path(args[0], n))) for n in args[1:]} if kind == "unchild"
-                 else {support.name_of(self.shape(args[0]))} if kind == "move" else set())
+        with self.store.transaction():
+            moved = ({support.name_of(self.shape(support.Bench._path(args[0], n))) for n in args[1:]}
+                     if kind == "unchild" else {support.name_of(self.shape(args[0]))} if kind == "move" else set())
         for adjustment in adjustments:
             other = adjustment["kind"] == "grid" and state is not None and adjustment["container"] != state["container"]
             if kind == "logical":  # an entry of any kind, which may adjust several grids: shown as it ends

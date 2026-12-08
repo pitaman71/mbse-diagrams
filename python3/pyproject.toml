@@ -9,7 +9,7 @@ description = "Diagrams of mbse-schemas data, laid out incrementally: logical, c
 keywords = ["diagrams", "layout", "incremental layout", "visualization", "mbse", "sysml"]
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["kiwisolver==1.5.1", "mbse-schemas>=0.41.2,<1.0"]
+dependencies = ["kiwisolver==1.5.1", "mbse-schemas>=0.45.0,<1.0"]
 
 [tool.setuptools.packages.find]
 include = ["mbse*"]

@@ -59,24 +59,32 @@ interface Tuning {
   title: number;
 }
 
-/** A frame or a placement, as an element writes it: its values, read from the engine. */
+/** A step of an object's path from the diagram directory: its schema's name, and the key its owner owns it by. */
+type Step = [string, unknown[]];
+
+/** A frame or a placement, as an element writes it: what it annotates, `of`, by the steps of its path from the
+ * diagram directory, and `key`, their text; and its values, read from the engine. */
 interface Annotation {
-  of: any;
+  of: Step[];
+  key: string;
   kind: "frame" | "placement";
   role: string;
   values: () => number[];
 }
 
-/** A shape or the diagram: the constraints and annotations it translates to, as last translated. */
+/** A shape or the diagram: its name among its diagram's shapes (null for the diagram), and the constraints and
+ * annotations it translates to, as last translated; `x`, its object, as the visit `seen` read it. */
 interface Element {
   x: any;
+  name: string | null;
   key: string;
   depth: number;
   unit: number;
+  seen: number;
   turn: number;
   constraints: Map<string, Constraint>;
-  annotations: Map<any, Annotation>;
-  children: Set<any>;
+  annotations: Map<string, Annotation>;
+  children: Set<string | null>;
 }
 
 /** `x`'s unit length: the diagram's, or a shape's, its container's times the scaling factor. */
@@ -85,32 +93,37 @@ export function unit_length(x: any): number {
   return unit_length(Logical.container_of(x)) * tuning(diagramOf(x)).scaling;
 }
 
-/** One diagram's physical layout, followed one mutation at a time. */
+/** One diagram's physical layout, followed one mutation at a time. Each of its calls is made within a transaction of
+ * the diagram's store, in which it reads the diagram again, by its name in the diagram directory, and each shape it
+ * holds by its name in the diagram: what it holds of them outlives each transaction. */
 export class Layout {
   private set: ConstraintSet;
-  private elements = new Map<any, Element>();
+  private store: any;
+  private name: string;
+  private elements = new Map<string | null, Element>(); // by the shape's name, null for the diagram's
   private dirty = new Set<Element>();
-  private written = new Map<any, number[]>();
+  private written = new Map<string, number[]>(); // by the text of the annotated object's steps
   private tuned = "";
   private made = 0; // elements made so far: each key is its own
+  private visit = 0; // each call's: the elements read in it
+  private diagram: any = null; // as this call reads it
 
-  constructor(private diagram: any, engine: Engine = new KiwiEngine()) {
+  constructor(diagram: any, engine: Engine = new KiwiEngine()) {
+    this.store = Proxies.store_of(diagram);
+    this.name = Logical.name_of(diagram) as string;
     this.set = new ConstraintSet(engine);
   }
 
   /** Before a mutation removes `shape`: drops its constraints and annotations, and its children's. */
   removing(shape: any): void {
-    const e = this.elements.get(shape) as Element;
-    for (const child of e.children) this.removing(child);
-    for (const id of e.constraints.keys()) this.set.change(id, null);
-    for (const of of e.annotations.keys()) this.written.delete(of);
-    this.elements.delete(shape);
-    this.dirty.delete(e);
+    this.begin();
+    this.drop(Logical.name_of(shape));
   }
 
   /** After a mutation, given the objects it touched: translates again what they touch, solves, and returns the
    * mutation that writes what changed, or null. */
   follow(touched: any[]): any {
+    this.begin();
     const tuned = JSON.stringify(tuning(this.diagram));
     if (tuned !== this.tuned) { // every unit length and margin with it
       this.tuned = tuned;
@@ -139,20 +152,48 @@ export class Layout {
     for (const e of this.elements.values()) {
       for (const a of e.annotations.values()) {
         const values = a.values();
-        const was = this.written.get(a.of);
+        const was = this.written.get(a.key);
         if (was === undefined || values.some((v, i) => Math.abs(v - (was[i] as number)) >= 1e-6)) {
           const rounded = values.map(tidy);
-          this.written.set(a.of, rounded);
+          this.written.set(a.key, rounded);
           changed.push([a, rounded]);
         }
       }
     }
-    return changed.length ? mutation(this.diagram, changed) : null;
+    return changed.length ? mutation(this.store, changed) : null;
   }
 
   /** The ids of the constraints the engine refused, queued in order. */
   ignored(): string[] {
     return this.set.ignored();
+  }
+
+  // --- what it reads, within each call's transaction ---
+
+  /** A call begins: its diagram read again, and each element when it is next needed. */
+  private begin(): void {
+    this.visit++;
+    this.diagram = this.store.singleton("Logical.Diagrams").owns({ name: this.name });
+  }
+
+  /** An element's object, read in this call: a shape's, by its name, where the call has not yet read it, as the
+   * diagram's it always has. */
+  private of(e: Element): any {
+    if (e.seen !== this.visit) {
+      e.x = this.diagram.owns({ name: e.name });
+      e.seen = this.visit;
+    }
+    return e.x;
+  }
+
+  /** Drops an element's constraints and annotations, and its children's. */
+  private drop(name: string | null): void {
+    const e = this.elements.get(name) as Element;
+    for (const child of e.children) this.drop(child);
+    for (const id of e.constraints.keys()) this.set.change(id, null);
+    for (const key of e.annotations.keys()) this.written.delete(key);
+    this.elements.delete(name);
+    this.dirty.delete(e);
   }
 
   // --- what a touched object touches ---
@@ -167,14 +208,16 @@ export class Layout {
   }
 
   private element(x: any): Element {
-    let e = this.elements.get(x);
+    const name = isDiagram(x) ? null : Logical.name_of(x);
+    let e = this.elements.get(name);
     if (e === undefined) {
-      const depth = isDiagram(x) ? 0 : (this.element(Logical.container_of(x)).depth + 1);
-      e = { x, key: `e${this.made++}.${Logical.name_of(x)}`, depth, unit: unit_length(x), turn: 0,
+      const depth = name === null ? 0 : (this.element(Logical.container_of(x)).depth + 1);
+      e = { x, name, key: `e${this.made++}.${Logical.name_of(x)}`, depth, unit: unit_length(x), seen: 0, turn: 0,
         constraints: new Map(), annotations: new Map(), children: new Set() };
-      this.elements.set(x, e);
+      this.elements.set(name, e);
       this.dirty.add(e);
     }
+    [e.x, e.seen] = [x, this.visit];
     return e;
   }
 
@@ -183,19 +226,19 @@ export class Layout {
   /** An element's constraints, by id, and its annotations, which it takes at once. */
   private translate(e: Element): Map<string, Constraint> {
     const made = new Map<string, Constraint>();
-    const annotations = new Map<any, Annotation>();
+    const annotations = new Map<string, Annotation>();
     const add = (label: string, c: Constraint): void => { made.set(`${e.key}:${label}`, c); };
-    if (isShape(e.x)) this.shape(e, add, annotations);
+    if (isShape(this.of(e))) this.shape(e, add, annotations);
     this.grid(e, add, annotations);
-    for (const of of e.annotations.keys()) if (!annotations.has(of)) this.written.delete(of);
+    for (const key of e.annotations.keys()) if (!annotations.has(key)) this.written.delete(key);
     e.annotations = annotations;
     return made;
   }
 
   /** A shape's points, content and frame. */
-  private shape(e: Element, add: (label: string, c: Constraint) => void, annotations: Map<any, Annotation>): void {
+  private shape(e: Element, add: (label: string, c: Constraint) => void, annotations: Map<string, Annotation>): void {
     const v = (n: string): string => `${e.key}.${n}`;
-    const s = e.x;
+    const s = this.of(e);
     const tuned = tuning(diagramOf(s));
     const [minimum, title] = [tidy(tuned.minimum * e.unit), tidy(tuned.title * e.unit)];
     const [origin] = [...s.origin].map((x: any) => x.point);
@@ -240,34 +283,35 @@ export class Layout {
     add("frame.height", least([1, v("H")]));
     const value = (n: string): number => this.set.value(v(n));
     for (const p of offsets) {
-      annotations.set(p.point, { of: p.point, kind: "placement", role: "point", values: () => [
-        tidy(value("ox") + p.at[0]), tidy(value("oy") + p.at[1]), p.at[0], p.at[1], tidy(p.direction)] });
+      annotate(annotations, p.point, "placement", "point", () => [
+        tidy(value("ox") + p.at[0]), tidy(value("oy") + p.at[1]), p.at[0], p.at[1], tidy(p.direction)]);
     }
   }
 
   /** A container's grid: its columns and rows, its cells, and the shapes in them; and its children's units. */
-  private grid(e: Element, add: (label: string, c: Constraint) => void, annotations: Map<any, Annotation>): void {
+  private grid(e: Element, add: (label: string, c: Constraint) => void, annotations: Map<string, Annotation>): void {
     const v = (n: string): string => `${e.key}.${n}`;
     const value = (n: string): number => this.set.value(v(n));
-    const grid = gridOf(e.x);
-    const diagram = isDiagram(e.x);
-    if (diagram) e.unit = tuning(e.x).unit;
+    const x = this.of(e);
+    const grid = gridOf(x);
+    const diagram = isDiagram(x);
+    if (diagram) e.unit = tuning(x).unit;
     if (grid === null) return; // the diagram, once it has its grid, or a shape, once it is a container
-    const t = tuning(diagramOf(e.x));
+    const t = tuning(diagramOf(x));
     const m = t.margin;
     const [unit, turn] = [e.unit * t.scaling, e.turn + (grid.cell_rotation.degrees.get() ?? 0)];
     const at = (): Pair => (diagram ? [0, 0] : [value("L"), value("T")]);
     if (diagram) {
       add("grid.left", c("==", 0, [1, v("gL")]));
       add("grid.top", c("==", 0, [1, v("gT")]));
-      annotations.set(e.x, { of: e.x, kind: "frame", role: "diagram", values: () =>
-        [0, 0, 0, 0, tidy(value("gW")), tidy(value("gH")), e.unit] });
+      annotate(annotations, x, "frame", "diagram", () =>
+        [0, 0, 0, 0, tidy(value("gW")), tidy(value("gH")), e.unit]);
     }
-    annotations.set(grid, { of: grid, kind: "frame", role: "grid", values: () => [tidy(value("gL")),
+    annotate(annotations, grid, "frame", "grid", () => [tidy(value("gL")),
       tidy(value("gT")), tidy(value("gL") - at()[0]), tidy(value("gT") - at()[1]), tidy(value("gW")),
-      tidy(value("gH")), e.unit] });
+      tidy(value("gH")), e.unit]);
     const cells = cellsOf(grid);
-    const children = new Set<any>();
+    const children = new Set<string | null>();
     if (cells.length === 0) {
       add("grid.width", c("==", 0, [1, v("gW")]));
       add("grid.height", c("==", 0, [1, v("gH")]));
@@ -291,14 +335,14 @@ export class Layout {
     for (const cell of cells) {
       const [cx, cy, cw, ch] = [`column${cell.column}.X`, `row${cell.row}.Y`, `column${cell.column}.W`,
         `row${cell.row}.H`];
-      annotations.set(cell.cell, { of: cell.cell, kind: "frame", role: "cell", values: () => [tidy(value(cx)),
+      annotate(annotations, cell.cell, "frame", "cell", () => [tidy(value(cx)),
         tidy(value(cy)), tidy(value(cx) - value("gL")), tidy(value(cy) - value("gT")), tidy(value(cw)),
-        tidy(value(ch)), e.unit] });
+        tidy(value(ch)), e.unit]);
       const [along, alongSize, across, acrossSize, sAlong, sAlongSize, sAcross, sAcrossSize] = rows
         ? [cy, ch, cx, cw, "T", "H", "L", "W"] : [cx, cw, cy, ch, "L", "W", "T", "H"];
       const kids = cell.shapes.map((s) => {
         const child = this.element(s);
-        children.add(s);
+        children.add(child.name);
         if (child.unit !== unit || child.turn !== turn) { // a context its points are placed in
           [child.unit, child.turn] = [unit, turn];
           this.dirty.add(child);
@@ -317,14 +361,14 @@ export class Layout {
           add(`${label}.after`, c("==", -m, [1, w(sAlong)], [-1, p(sAlong)], [-1, p(sAlongSize)]));
         }
         const value2 = (n: string): number => this.set.value(w(n));
-        annotations.set(k.x, { of: k.x, kind: "frame", role: "shape", values: () => [tidy(value2("L")),
+        annotate(annotations, k.x, "frame", "shape", () => [tidy(value2("L")),
           tidy(value2("T")), tidy(value2("L") - value(cx)), tidy(value2("T") - value(cy)), tidy(value2("W")),
-          tidy(value2("H")), k.unit] });
+          tidy(value2("H")), k.unit]);
         const [origin] = [...k.x.origin].map((x: any) => x.point);
         if (origin !== undefined) {
           const direction = tidy(compassOf(origin));
-          annotations.set(origin, { of: origin, kind: "placement", role: "point", values: () => [tidy(value2("ox")),
-            tidy(value2("oy")), tidy(value2("ox") - value(cx)), tidy(value2("oy") - value(cy)), direction] });
+          annotate(annotations, origin, "placement", "point", () => [tidy(value2("ox")),
+            tidy(value2("oy")), tidy(value2("ox") - value(cx)), tidy(value2("oy") - value(cy)), direction]);
         }
       });
       const [first, last] = [kids[0] as Element, kids[kids.length - 1] as Element];
@@ -337,29 +381,41 @@ export class Layout {
 
 // --- the mutation that writes what changed ---
 
-/** An upsert of each changed annotation, found by its owner's path from the diagram directory. */
-function mutation(diagram: any, changed: [Annotation, number[]][]): any {
-  const store: any = Proxies.store_of(diagram);
+/** The annotation of `x`, a frame or a placement, by the steps of its path from the diagram directory. */
+function annotate(annotations: Map<string, Annotation>, x: any, kind: "frame" | "placement", role: string,
+  values: () => number[]): void {
+  const of: Step[] = [];
+  for (let at = x; at.as_schema().name !== "Logical.DiagramDirectory"; at = Logical.owner_of(at)) {
+    const name: string = at.as_schema().name;
+    of.unshift([name, name === "Container.OfCell" ? [at.row.get(), at.column.get()] : [Logical.name_of(at)]]);
+  }
+  const key = JSON.stringify(of, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+  annotations.set(key, { of, key, kind, role, values });
+}
+
+/** An upsert of each changed annotation, found by its owner's path from the diagram directory; built outside the
+ * transaction open, a value that outlives it. */
+function mutation(store: any, changed: [Annotation, number[]][]): any {
   const symbols: Record<string, any> = { directory: store.Logical.DiagramDirectory };
   const specs: ((_: any) => any)[] = [];
-  const named = new Map<any, string>();
-  const name = (x: any): string => {
-    const kind: string = x.as_schema().name;
-    if (kind === "Logical.DiagramDirectory") return "directory";
-    let s = named.get(x);
+  const named = new Map<string, string>([["[]", "directory"]]);
+  const name = (steps: Step[]): string => {
+    const text = JSON.stringify(steps, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
+    let s = named.get(text);
     if (s === undefined) {
-      const owner = name(Logical.owner_of(x)); // owners first, so that the upsert finds each by its owner and key
-      s = `o${named.size}`;
-      named.set(x, s);
+      const owner = name(steps.slice(0, -1)); // owners first, so that the upsert finds each by its owner and key
+      const [kind, key] = steps[steps.length - 1] as Step;
+      s = `o${named.size - 1}`;
+      named.set(text, s);
       const [module, schema] = kind.split(".") as [string, string];
       symbols[s] = store[module][schema];
       const symbol = s;
       if (kind === "Container.OfCell") { // its grid's, by its row and column
-        const [r, k] = [x.row.get(), x.column.get()];
+        const [r, k] = key;
         specs.push((_: any) => _[owner].cells((a: any) => a.insert((e: any) => e.cell(_[symbol]).row(r).column(k))));
       } else {
-        const key = Logical.name_of(x) as string;
-        specs.push((_: any) => _[owner].owns({ [key]: (e: any) => e.owned(_[symbol]) }));
+        const [n] = key as [string];
+        specs.push((_: any) => _[owner].owns({ [n]: (e: any) => e.owned(_[symbol]) }));
       }
     }
     return s;
@@ -379,7 +435,7 @@ function mutation(diagram: any, changed: [Annotation, number[]][]): any {
         (_: any) => placed(_[w]).direction(values[4]));
     }
   });
-  return store.Mutations.OfTransaction((t: any) => t.mutations([(mu: any) => mu.upsert((u: any) => u.exists([
+  return store.expressed((t: any) => t.mutations([(mu: any) => mu.upsert((u: any) => u.exists([
     (p: any) => p.symbols(symbols).spec(specs)]))]));
 }
 

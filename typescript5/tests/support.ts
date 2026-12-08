@@ -1,7 +1,8 @@
 /**
  * The suites' bench: two stores with the layouts installed and one diagram, `overview`, and a step for each kind of
- * mutation, each a transaction expression run in the source store; its effect, a journal entry, is journalled and
- * followed by a `Driver` in the layout store, which the suites read.
+ * mutation, each a transaction expression run in the source store; what it changed, a journal transaction (a
+ * `Changes.Transaction`), is journalled and followed by a `Driver` in the layout store, which the suites read, each
+ * read within a transaction of the store it reads.
  *
  * A shape is named by its handle, the path it was made at: `cpu` a top-level shape, `cpu.a` the child `a` of `cpu`.
  * Every shape is owned by the diagram, by its handle, which is unique in it, and is a member of it, contained or not;
@@ -36,7 +37,8 @@ export function grid_symbol(path: string): string {
 }
 
 /** A shape's name, the last part of its handle; the diagram's, for the diagram; and a grid's or a cell's, its owners'
- * names too, `cpu/grid/0,1`, since every grid is a `grid` and cells of different grids share coordinates. */
+ * names too, `cpu/grid/0,1`, since every grid is a `grid` and cells of different grids share coordinates; read within
+ * a transaction. */
 export function name_of(x: any): string {
   const kind = x.as_schema().name;
   if (kind === "Container.OfCell") return `${name_of(Logical.owner_of(x))}/${x.row.get()},${x.column.get()}`;
@@ -44,6 +46,19 @@ export function name_of(x: any): string {
   if (kind === "Logical.OfShape") return name.slice(name.lastIndexOf(".") + 1);
   if (kind !== "Logical.OfGrid") return name;
   return `${name_of(Logical.owner_of(x))}/${name}`;
+}
+
+/** The name `name_of` gives the object a path designates, read from the keys of the entries it passes: a cell's by
+ * its row and column, a grid's as `grid`. */
+export function path_name(path: any): string {
+  const keys: any[] = [];
+  for (let at = path.next; "entry" in at; at = at.entry.next) keys.push(at.entry.properties);
+  const named = (k: number): string => {
+    if ("row" in keys[k]) return `${named(k - 1)}/${keys[k].row},${keys[k].column}`;
+    const name: string = keys[k].name;
+    return name === "grid" ? `${named(k - 1)}/${name}` : name.slice(name.lastIndexOf(".") + 1);
+  };
+  return named(keys.length - 1);
 }
 
 /** Adjustments, or any value, as compact JSON text, each shape by its name and each pair as a list. */
@@ -117,8 +132,9 @@ export class Bench {
   /** The adjacency specs from `box`'s child `a` to its child `b` removed. */
   unspec(box: string, a: string, b: string): string {
     const pa = path(box, a);
-    const names = [...this.shape(pa).adjacent_to].filter((e: any) => name_of([...e.adjacency.to_shape][0].shape) === b)
-      .map((e: any) => Logical.name_of(e.adjacency) as string);
+    const names: string[] = this.store.transaction(() => [...this.shape(pa).adjacent_to]
+      .filter((e: any) => name_of([...e.adjacency.to_shape][0].shape) === b)
+      .map((e: any) => Logical.name_of(e.adjacency) as string));
     const sa = symbol(pa);
     return this.step("unspec", [box, a, b], [pa], false, ...names.map((n): Spec => (_: any) => _[sa].owns(
       (x: any) => x.remove((e: any) => e.name(n)))));
@@ -133,8 +149,10 @@ export class Bench {
   /** The shape `handle` moved, in one mutation, from its container, or the diagram's top level, into `to`, a shape,
    * keeping its handle and what it owns, with its adjacency specs, from and to it, removed. */
   move(handle: string, to: string): string {
-    const container = Logical.container_of(this.shape(handle));
-    const here = container.as_schema().name === "Logical.OfDiagram" ? "" : Logical.name_of(container) as string;
+    const here: string = this.store.transaction(() => {
+      const container = Logical.container_of(this.shape(handle));
+      return container.as_schema().name === "Logical.OfDiagram" ? "" : Logical.name_of(container) as string;
+    });
     return this.relocate("move", [handle, to], [handle], here, to);
   }
 
@@ -142,6 +160,12 @@ export class Bench {
   private relocate(kind: string, args: unknown[], handles: string[], here: string, to: string): string {
     const paths = [...[here, to].filter((p) => p), ...handles];
     const specs: Spec[] = [];
+    this.store.transaction(() => this.relocating(handles, here, to, paths, specs));
+    return this.stepping(kind, args, paths, [], false, specs, [here, to]);
+  }
+
+  /** The specs of `relocate`'s mutation, and the paths it finds, read within a transaction of the layout store. */
+  private relocating(handles: string[], here: string, to: string, paths: string[], specs: Spec[]): void {
     for (const handle of handles) {
       const s = symbol(handle);
       if (here) specs.push((_: any) => _[grid_symbol(here)].children((x: any) => x.remove((e: any) => e.child(_[s]))));
@@ -159,7 +183,6 @@ export class Bench {
         specs.push((_: any) => _[symbol(owner)].owns((x: any) => x.remove((f: any) => f.name(n))));
       }
     }
-    return this.stepping(kind, args, paths, [], false, specs, [here, to]);
   }
 
   /** `box`'s grid's cells turned by `degrees`, the grid made where it has none. */
@@ -184,7 +207,7 @@ export class Bench {
 
   // --- reading the layouts ---
 
-  /** The shape `at`, by its handle, or the diagram for `""`. */
+  /** The shape `at`, by its handle, or the diagram for `""`, within a transaction of the layout store. */
   shape(at: string): any {
     return at ? this.overview.owns({ name: at }) : this.overview;
   }
@@ -196,29 +219,30 @@ export class Bench {
   /** Each cell of `box`'s grid, in row and column order: its row and column, the names of the children it holds, in
    * order, each with its order, and its axis and extents. */
   cells(box: string): string {
-    return text([...Logical.grid_of(this.shape(box)).cells]
+    return this.store.transaction(() => text([...Logical.grid_of(this.shape(box)).cells]
       .sort((x: any, y: any) => Number(x.cell.row.get() - y.cell.row.get()) ||
         Number(x.cell.column.get() - y.cell.column.get()))
       .map((e: any) => [[e.cell.row.get(), e.cell.column.get()], [...e.cell.children].map((h: any) =>
-        [name_of(h.shape), h.order.get()]), e.cell.grows.get(), e.cell.rows.get(), e.cell.columns.get()]));
+        [name_of(h.shape), h.order.get()]), e.cell.grows.get(), e.cell.rows.get(), e.cell.columns.get()])));
   }
 
   /** `box`'s grid's rules, in the order they reached it: each one's shapes, degrees and whether it is ignored. */
   rules(box: string): string {
-    return text([...Logical.grid_of(this.shape(box)).rules].map((e: any) => {
+    return this.store.transaction(() => text([...Logical.grid_of(this.shape(box)).rules].map((e: any) => {
       const spec = [...e.rule.spec][0].adjacency;
       return [[...spec.from_shape][0].shape, [...spec.to_shape][0].shape, spec.rotation.degrees.get(),
         e.rule.ignored.get()];
-    }));
+    })));
   }
 
   /** `box`'s grid's ignored rules, in their order: each one's shapes and degrees. */
   queue(box: string): string {
-    return text(Container.ignored(this.shape(box)));
+    return this.store.transaction(() => text(Container.ignored(this.shape(box))));
   }
 
   problems(...boxes: string[]): string[][] {
-    return boxes.map((box) => Validators.Validate(this.store).Reachable(this.store.Logical.OfShape, this.shape(box)));
+    return this.store.transaction(() => boxes.map((box) =>
+      Validators.Validate(this.store).Reachable(this.store.Logical.OfShape, this.shape(box))));
   }
 
   /** Has a fresh driver follow the journal again, in order, in a fresh layout store, as a viewer would, and gives the
@@ -286,33 +310,36 @@ export class Bench {
     return this.stepping(kind, args, paths, [], spec, specs, []);
   }
 
-  /** Runs a step's mutation in the source store, and has the driver follow its effect, its journal entry, in the
+  /** Runs a step's mutation in the source store, and has the driver follow its journal transaction, in the
    * layout store: none, where the mutation changed nothing. */
   private stepping(kind: string, args: unknown[], paths: string[], made: string[], spec: boolean | Record<string, any>,
     specs: Spec[], grids: string[]): string {
     const count = this.effects.length;
     this.source.transaction(this.expressing(paths, made, spec, specs, grids));
+    const journal = this.source.registered("Changes.Journal");
     const entry = this.effects.length > count
-      ? Json.dumps(Plain.ToPlain(this.source).Transaction(this.effects[this.effects.length - 1])) : null;
+      ? Json.dumps((Plain.ToPlain(this.source)(journal, this.effects[this.effects.length - 1]) as any[])[0]) : null;
     const adjusted = this.apply(kind, args, entry);
     this.journal.push([kind, args, entry, adjusted, this.placed]);
     return adjusted;
   }
 
-  /** The driver follows a journal entry, `entry`, plain data as text, or nothing: the container layout's adjustments,
-   * as text; `placed` is what placement wrote. */
+  /** The driver follows a journal transaction, `entry`, plain data as text, or nothing: the container layout's
+   * adjustments, as text; `placed` is what placement wrote. */
   apply(_kind: string, _args: unknown[], entry: string | null): string {
-    const [adjustments, tx] = entry === null ? [[], null]
-      : this.driver.follow(Plain.FromPlain(this.store).Transaction(Json.loads(entry)));
+    const [adjustments, tx] = entry === null ? [[], null] : this.driver.follow(
+      Plain.FromPlain(this.store)(this.store.registered("Changes.Transaction"), Json.loads(entry)));
     this.placed = !this.physical ? "" : tx === null ? "[]" : written(this.store, tx);
-    return text(adjustments);
+    return text(adjustments.map((a: Record<string, any>) => Object.fromEntries(Object.entries(a).map(([k, v]) =>
+      [k, typeof v?.as_schema === "function" ? path_name(JSON.parse(Json.dumps(Plain.ToPlain(this.store)(
+        v.as_schema(), v))).path) : v])))); // each object by its reference's name
   }
 
   /** Where the store's frames and placements differ from a layout of the diagram made afresh, from what it holds now,
    * by more than two millionths of a unit, each by the name of what it annotates: none, where following mutation by
    * mutation ends as placing it all at once does. */
   afresh(): string[] {
-    const tx = new Placement.Layout(this.overview).follow([this.overview]);
+    const tx = this.store.transaction(() => new Placement.Layout(this.overview).follow([this.overview]));
     return unmatched(tx === null ? "[]" : written(this.store, tx), this.held());
   }
 
@@ -332,7 +359,7 @@ export class Bench {
         }
       }
     };
-    visit(this.overview);
+    this.store.transaction(() => visit(this.overview));
     return JSON.stringify(rows);
   }
 
@@ -375,7 +402,7 @@ export function written(store: any, tx: any): string {
   const [pattern] = JSON.parse(Json.dumps(Plain.ToPlain(store).Transaction(tx))).mutations[0].upsert.exists;
   const schema = (symbol: string): string => { // a schema's path ends with its module's name, then its own
     const names: string[] = [];
-    for (let at = pattern.symbols[symbol].schema[0].$ref.next; at.entry; at = at.entry.next) {
+    for (let at = pattern.symbols[symbol].schema[0].path.next; at.entry; at = at.entry.next) {
       names.push(at.entry.properties.name);
     }
     return names.join(".");
@@ -387,14 +414,14 @@ export function written(store: any, tx: any): string {
       for (const m of mutations) {
         if (m.as_adjacency?.name === "cells") { // a cell, by its row and column
           for (const entry of m.as_adjacency.mutations[0].insert.entries) {
-            const link = entry.mutations.find((x: any) => x.as_link).as_link.mutations[0].set.ref.symbol;
+            const link = entry.mutations.find((x: any) => x.as_link).as_link.mutations[0].set.reference.symbol;
             const at = Object.fromEntries(entry.mutations.filter((x: any) => x.as_property).map((x: any) =>
               [x.as_property.name, x.as_property.mutations[0].set.value]));
             owner.set(link, [symbol, `${at.row},${at.column}`]);
           }
         } else if (m.as_adjacency?.name === "owns") {
           for (const entry of m.as_adjacency.mutations[0].insert.entries) {
-            const link = entry.mutations.find((x: any) => x.as_link).as_link.mutations[0].set.ref.symbol;
+            const link = entry.mutations.find((x: any) => x.as_link).as_link.mutations[0].set.reference.symbol;
             const name = entry.mutations.find((x: any) => x.as_property).as_property.mutations[0].set.value;
             owner.set(link, [symbol, name]);
           }

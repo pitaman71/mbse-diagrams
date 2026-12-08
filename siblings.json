@@ -1,11 +1,11 @@
 {
   "mbse-basis": {
     "repository": "git@github.com:pitaman71/mbse-basis.git",
-    "commit": "f7b83df0ad121d290b75ddfcbb0ed778e06782f5"
+    "commit": "f1d5a8acfd9d7c5b4d24cf30d59be57f31cbc1b1"
   },
   "mbse-schemas": {
     "repository": "git@github.com:pitaman71/mbse-schemas.git",
-    "commit": "808b08ed1d98b011fde7b0503fe6828d02e4530b",
-    "version": "0.45.0"
+    "commit": "b6e290318cfc94ed12f394ee8c992de14eedcba6",
+    "version": "0.46.0"
   }
 }
